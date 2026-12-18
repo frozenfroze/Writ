@@ -39,9 +39,12 @@ fi
 # tests or exempt, and what proves a source file (bin/lib/test_paths.py find-test). Empty
 # output means the project has no writ.json, so the built-in rule below applies unchanged.
 TP_RC=0
-TP_OUT=$(WRIT_DIR_ABS="$WRIT_DIR" python3 "$WRIT_DIR/bin/lib/test_paths.py" find-test "$FILE" 2>&1) || TP_RC=$?
+TP_ERR_FILE=$(mktemp)
+TP_OUT=$(WRIT_DIR_ABS="$WRIT_DIR" python3 "$WRIT_DIR/bin/lib/test_paths.py" find-test "$FILE" 2>"$TP_ERR_FILE") || TP_RC=$?
+TP_ERR=$(tail -c 2000 "$TP_ERR_FILE" 2>/dev/null || true)
+rm -f "$TP_ERR_FILE"
 if [ "$TP_RC" -ne 0 ]; then
-    DENY="ENF-PROC-TDD-001: the test-first check could not run for '$FILE' (test_paths.py find-test exited $TP_RC): $TP_OUT"
+    DENY="ENF-PROC-TDD-001: the test-first check could not run for '$FILE' (test_paths.py find-test exited $TP_RC): $TP_ERR"
     log_gate_decision "test-first" "deny" "$DENY" "$FILE"
     emit_deny "$DENY"
     exit 0
@@ -49,11 +52,12 @@ fi
 if [ -n "$TP_OUT" ]; then
     TP_DECISION=$(printf '%s\n' "$TP_OUT" | sed -n 1p)
     TP_REASON=$(printf '%s\n' "$TP_OUT" | sed -n 2p)
-    if [ "$TP_DECISION" = "deny" ]; then
+    if [ "$TP_DECISION" = "allow" ]; then
+        log_gate_decision "test-first" "allow" "$TP_REASON" "$FILE"
+    else
+        [ "$TP_DECISION" = "deny" ] || TP_REASON="ENF-PROC-TDD-001: the test-first check gave no decision for '$FILE': $TP_OUT"
         log_gate_decision "test-first" "deny" "$TP_REASON" "$FILE"
         emit_deny "$TP_REASON"
-    else
-        log_gate_decision "test-first" "allow" "$TP_REASON" "$FILE"
     fi
     exit 0
 fi

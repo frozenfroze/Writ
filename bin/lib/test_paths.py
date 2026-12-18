@@ -89,7 +89,7 @@ def _any_glob_matches(file_path: str, globs: list[str]) -> bool:
 
 DEFAULT_ASSERT_MARKERS = r"\b(assert|expect|should|test_)\w*"
 _SPEC_RE = re.compile(r"""['"`](\.{1,2}/[^'"`\s]*)['"`]""")
-_WALK_SKIP = {".git", "node_modules"}
+_WALK_SKIP = {"node_modules"}  # plus every folder whose name starts with "."
 
 
 def find_git_root(file_path: str) -> Path | None:
@@ -108,6 +108,8 @@ def load_project_config(file_path: str) -> dict | None:
         return None
     config = load_config(root)
     config["_base"] = str(root)
+    if last_load_error:
+        config["_error"] = last_load_error
     return config
 
 
@@ -122,6 +124,11 @@ def _glob_re(glob: str) -> re.Pattern:
             out, i = out + "[^/]*", i + 1
         elif glob[i] == "?":
             out, i = out + "[^/]", i + 1
+        elif glob[i] == "[" and "]" in glob[i + 2:]:
+            end = glob.index("]", i + 2)
+            body = glob[i + 1:end]
+            body = "^" + body[1:] if body.startswith("!") else body
+            out, i = out + "[" + body.replace("\\", "\\\\") + "]", end + 1
         else:
             out, i = out + re.escape(glob[i]), i + 1
     return re.compile(out + r"\Z")
@@ -195,18 +202,44 @@ def resolve_test(src_path: str, config: dict) -> str:
     name = match_src(src_path, config)
     if not name:
         return ""
+    if "_base" in config:
+        # Project settings: every pattern covering the file, in order, so a test the
+        # earlier pattern's runner can rerun is preferred over a later pattern's.
+        for pat in _src_patterns(src_path, config):
+            for kind in _proof_kinds(pat):
+                result = _proof(kind, pat, src_path, config,
+                                re.compile(pat.get("assert_markers") or DEFAULT_ASSERT_MARKERS))
+                if result:
+                    return result
+        return ""
     pat = _find_pattern(config, name)
     if not pat:
         return ""
-    for kind in _proof_kinds(pat):
-        if kind == "import":
-            result = _import_proof(pat, src_path, config)
-        else:
-            result = _mirror_path(pat, src_path, config)
-            result = result if result and os.path.isfile(result) else ""
-        if result:
-            return result
-    return ""
+    regex = pat.get("src_to_test_regex")
+    template = pat.get("src_to_test_replace")
+    if not regex or not template:
+        return ""
+    m = re.match(regex, src_path)
+    if not m:
+        return ""
+
+    def _sub(token: re.Match) -> str:
+        idx = int(token.group(1))
+        return m.group(idx)
+
+    result = re.sub(r"\{(\d+)\}", _sub, template)
+    return result if os.path.isfile(result) else ""
+
+
+def _src_patterns(src_path: str, config: dict) -> list[dict]:
+    return [p for p in config.get("patterns", [])
+            if _pat_matches(p, src_path, "src_match", config)]
+
+
+def _proof(kind: str, pat: dict, src_path: str, config: dict, markers: re.Pattern) -> str:
+    if kind == "mirror":
+        return _mirror_proof(pat, src_path, config, markers)
+    return _import_proof(pat, src_path, config, markers)
 
 
 def _mirror_path(pat: dict, src_path: str, config: dict) -> str:
@@ -260,19 +293,27 @@ def _walk_roots(pbase: str, globs: list[str]) -> list[str]:
 def _import_proof(pat: dict, src_path: str, config: dict,
                   markers: re.Pattern | None = None) -> str:
     """A test under the pattern's test_match, with assertion markers, that imports src_path."""
-    pbase = _pattern_base(pat, config) or str(config.get("_base") or Path.cwd())
+    rooted = _pattern_base(pat, config)
+    pbase = rooted or str(config.get("_base") or Path.cwd())
     target = os.path.abspath(src_path)
     globs = pat.get("test_match", []) or []
     test_res = [_glob_re(g) for g in globs]
+    walk_roots = _walk_roots(pbase, globs) if rooted else [pbase]
     markers = markers or re.compile(pat.get("assert_markers") or DEFAULT_ASSERT_MARKERS)
     seen = set()
-    for walk_root in _walk_roots(pbase, globs):
+    for walk_root in walk_roots:
         for dirpath, dirnames, filenames in os.walk(walk_root):
-            dirnames[:] = sorted(d for d in dirnames if d not in _WALK_SKIP)
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in _WALK_SKIP and not d.startswith("."))
             for fn in sorted(filenames):
                 path = os.path.join(dirpath, fn)
-                rel = _rel_in(pbase, path)
-                if path in seen or rel is None or not any(r.match(rel) for r in test_res):
+                if path in seen:
+                    continue
+                if rooted:
+                    rel = _rel_in(pbase, path)
+                    if rel is None or not any(r.match(rel) for r in test_res):
+                        continue
+                elif not _any_glob_matches(path, globs):
                     continue
                 seen.add(path)
                 try:
@@ -290,35 +331,38 @@ def _import_proof(pat: dict, src_path: str, config: dict,
 def find_test(src_path: str, config: dict) -> tuple[str, str]:
     """("allow"|"deny", reason) for writing src_path, from a project config's patterns."""
     target = os.path.abspath(src_path)
+    if config.get("_error"):
+        return ("deny", f"ENF-PROC-TDD-001: .claude/writ.json could not be read, so the "
+                        f"test-first check cannot run: {config['_error']}")
     shown = os.path.relpath(target, config.get("_base") or os.getcwd())
     for pat in config.get("patterns", []):
         if _pat_matches(pat, target, "test_match", config):
             return ("allow", f"test file (pattern '{pat.get('name', '')}'), not gated")
-    pat = next((p for p in config.get("patterns", [])
-                if _pat_matches(p, target, "src_match", config)), None)
-    if pat is None:
+    pats = _src_patterns(target, config)
+    if not pats:
         return ("allow", f"'{shown}' is not a source file under any .claude/writ.json pattern")
-    name = pat.get("name", "")
-    if _pat_matches(pat, target, "exempt", config):
-        return ("allow", f"'{shown}' is exempt by pattern '{name}'")
-    markers = re.compile(pat.get("assert_markers") or DEFAULT_ASSERT_MARKERS)
+    for pat in pats:
+        if _pat_matches(pat, target, "exempt", config):
+            return ("allow", f"'{shown}' is exempt by pattern '{pat.get('name', '')}'")
     wanted = []
-    for kind in _proof_kinds(pat):
-        test = _mirror_proof(pat, target, config, markers) if kind == "mirror" \
-            else _import_proof(pat, target, config, markers)
-        if test:
-            return ("allow", f"proved by {test} (pattern '{name}', proof {kind})")
-        if kind == "mirror":
-            expected = _mirror_path(pat, target, config)
-            shown_expected = os.path.relpath(expected, config.get("_base") or os.getcwd()) \
-                if expected else "(no src_to_test_regex match)"
-            wanted.append(f"a test file with assertions at {shown_expected}")
-        else:
-            where = ", ".join(os.path.join(pat.get("root") or "", g)
-                              for g in pat.get("test_match", []))
-            wanted.append(f"a test with assertions that imports it, in {where}")
-    return ("deny", f"ENF-PROC-TDD-001: writing '{shown}' requires "
-                    f"{' or '.join(wanted)} (pattern '{name}').")
+    for pat in pats:
+        name = pat.get("name", "")
+        markers = re.compile(pat.get("assert_markers") or DEFAULT_ASSERT_MARKERS)
+        for kind in _proof_kinds(pat):
+            test = _proof(kind, pat, target, config, markers)
+            if test:
+                return ("allow", f"proved by {test} (pattern '{name}', proof {kind})")
+            if kind == "mirror":
+                expected = _mirror_path(pat, target, config)
+                shown_expected = os.path.relpath(expected, config.get("_base") or os.getcwd()) \
+                    if expected else "(no src_to_test_regex match)"
+                wanted.append(f"a test file with assertions at {shown_expected} (pattern '{name}')")
+            else:
+                where = ", ".join(os.path.join(pat.get("root") or "", g)
+                                  for g in pat.get("test_match", []))
+                wanted.append(f"a test with assertions that imports it, in {where} "
+                              f"(pattern '{name}')")
+    return ("deny", f"ENF-PROC-TDD-001: writing '{shown}' requires {' or '.join(wanted)}.")
 
 
 def _proof_kinds(pat: dict) -> list[str]:
@@ -394,7 +438,7 @@ def runner_for(
     cfg_rel = pat.get("runner_config_file", "") or ""
     cfg_abs = ""
     if cfg_rel:
-        base = Path(cwd) if cwd else Path.cwd()
+        base = Path(pbase) if pbase is not None else (Path(cwd) if cwd else Path.cwd())
         candidate = base / cfg_rel
         if candidate.is_file():
             cfg_abs = str(candidate)

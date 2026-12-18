@@ -250,6 +250,90 @@ class TestCombinedProof:
         assert "imports it" in out[1]
 
 
+# Review fixes: rules of the settings that were unproven or wrong in the first cut.
+class TestSettingsEdges:
+    def test_default_markers_apply_when_assert_markers_is_absent(self, tmp_path: Path):
+        pattern = {k: v for k, v in API_PATTERN.items() if k != "assert_markers"}
+        root = _repo(tmp_path, [pattern])
+        src = _write(root / "apps/api/src/k.ts", "export {}\n")
+        _write(root / "apps/api/test/unit/k.test.ts", "import '../../src/k.js';\nassert(true);\n")
+        assert _find_test(src, tmp_path)[0] == "allow"
+
+    def test_unrooted_pattern_matches_absolute_paths_for_import_proof(self, tmp_path: Path):
+        pattern = {"name": "py", "src_match": ["*/src/*.py"], "test_match": ["*/tests/*.py"],
+                   "proof": "import"}
+        root = _repo(tmp_path, [pattern])
+        src = _write(root / "src/mod.py", "x = 1\n")
+        _write(root / "tests/check.py", "load('../src/mod.py')\nassert True\n")
+        assert _find_test(src, tmp_path)[0] == "allow"
+
+    def test_invalid_writ_json_denies_and_names_the_error(self, tmp_path: Path):
+        root = _repo(tmp_path, None)
+        _write(root / ".claude" / "writ.json", "{ not json")
+        src = _write(root / "apps/api/src/l.ts", "export {}\n")
+        out = _find_test(src, tmp_path)
+        assert out[0] == "deny"
+        assert "writ.json" in out[1]
+
+    def test_files_inside_writ_itself_are_left_to_the_builtin_rule(self, tmp_path: Path):
+        root = _repo(tmp_path, [API_PATTERN])
+        src = _write(root / "apps/api/src/m.ts", "export {}\n")
+        p = subprocess.run([sys.executable, str(TEST_PATHS), "find-test", str(src)],
+                           cwd=str(tmp_path), capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, WRIT_DIR_ABS=str(root)))
+        assert p.returncode == 0 and p.stdout.strip() == ""
+
+    def test_bracket_class_in_a_glob_matches(self, tmp_path: Path):
+        pattern = dict(API_PATTERN, src_match=["src/[ab].ts"])
+        root = _repo(tmp_path, [pattern])
+        src = _write(root / "apps/api/src/a.ts", "export {}\n")
+        assert _find_test(src, tmp_path)[0] == "deny"
+
+    def test_dot_folders_are_not_searched_for_tests(self, tmp_path: Path):
+        pattern = dict(API_PATTERN, test_match=["**/*.test.ts"])
+        root = _repo(tmp_path, [pattern])
+        src = _write(root / "apps/api/src/n.ts", "export {}\n")
+        _write(root / "apps/api/.cache/n.test.ts", "import '../src/n.js';\nexpect(1);\n")
+        assert _find_test(src, tmp_path)[0] == "deny"
+
+
+# Split patterns over one source folder: any pattern whose src_match covers the file can
+# prove it, and only a pattern with a runner_command has its tests rerun at end of turn.
+class TestSplitPatterns:
+    UNIT = dict(API_PATTERN, name="api-unit", test_match=["test/unit/**/*.test.ts"])
+    INTEGRATION = {k: v for k, v in dict(API_PATTERN, name="api-integration",
+                   test_match=["test/integration/**/*.test.ts"]).items()
+                   if k != "runner_command"}
+
+    def test_a_later_pattern_can_prove_the_file(self, tmp_path: Path):
+        root = _repo(tmp_path, [self.UNIT, self.INTEGRATION])
+        src = _write(root / "apps/api/src/o.ts", "export {}\n")
+        test = _write(root / "apps/api/test/integration/o.test.ts",
+                      "import '../../src/o.js';\nexpect(1);\n")
+        out = _find_test(src, tmp_path)
+        assert out[0] == "allow"
+        assert str(test) in out[1] and "api-integration" in out[1]
+
+    def test_resolve_test_prefers_the_earlier_pattern(self, tmp_path: Path):
+        root = _repo(tmp_path, [self.UNIT, self.INTEGRATION])
+        src = _write(root / "apps/api/src/p.ts", "export {}\n")
+        _write(root / "apps/api/test/integration/a.test.ts", "import '../../src/p.js';\nexpect(1);\n")
+        unit = _write(root / "apps/api/test/unit/z.test.ts", "import '../../src/p.js';\nexpect(1);\n")
+        assert _cli("resolve-test", src, tmp_path)[0] == str(unit)
+
+    def test_a_pattern_without_runner_command_is_not_rerun(self, tmp_path: Path):
+        root = _repo(tmp_path, [self.UNIT, self.INTEGRATION])
+        test = _write(root / "apps/api/test/integration/q.test.ts", "expect(1)\n")
+        assert _cli("runner-for", test, tmp_path)[0] == ""
+
+    def test_runner_config_file_is_found_in_the_pattern_root(self, tmp_path: Path):
+        pattern = dict(API_PATTERN, runner_config_file="vitest.config.ts")
+        root = _repo(tmp_path, [pattern])
+        cfg = _write(root / "apps/api/vitest.config.ts", "export default {}\n")
+        test = _write(root / "apps/api/test/unit/q.test.ts", "expect(1)\n")
+        assert _cli("runner-for", test, tmp_path)[1] == str(cfg)
+
+
 # Where the settings come from: the git root of the file, never the shell's folder.
 class TestSettingsLocation:
     def test_settings_found_from_a_worktree_whose_git_is_a_file(self, tmp_path: Path):
@@ -337,6 +421,21 @@ class TestHookEndToEnd:
         assert out is None
         rows = self._gate_rows(tmp_path, sid)
         assert any(r["decision"] == "allow" and str(test) in r["reason"] for r in rows)
+
+    def test_helper_crash_denies_with_the_error(self, tmp_path: Path):
+        root = _repo(tmp_path, [dict(API_PATTERN, assert_markers="(unclosed")])
+        sid = self._work_session(tmp_path)
+        out = self._run(tmp_path, sid, root / "apps/api/src/r.ts", cwd=root)
+        assert out is not None and out.get("permissionDecision") == "deny"
+        assert "could not run" in out.get("permissionDecisionReason", "")
+
+    def test_manual_test_grant_admits_before_the_settings_are_read(self, tmp_path: Path):
+        root = _repo(tmp_path, [API_PATTERN])
+        sid = self._work_session(tmp_path)
+        grant = REPO / "bin" / "lib" / "manual_test_grant.py"
+        subprocess.run([sys.executable, str(grant), "mint", sid, "manual test approved"],
+                       env=self._env(tmp_path), check=True, capture_output=True, text=True)
+        assert self._run(tmp_path, sid, root / "apps/api/src/s.ts", cwd=root) is None
 
     def test_project_without_writ_json_keeps_builtin_src_rule(self, tmp_path: Path):
         root = _repo(tmp_path, None)
