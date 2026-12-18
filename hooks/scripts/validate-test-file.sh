@@ -35,6 +35,29 @@ if [ -f "$GRANT_LIB" ] && python3 "$GRANT_LIB" admit "$SESSION_ID" "$FILE" >/dev
     exit 0
 fi
 
+# Project settings first: <git root>/.claude/writ.json decides which files are source,
+# tests or exempt, and what proves a source file (bin/lib/test_paths.py find-test). Empty
+# output means the project has no writ.json, so the built-in rule below applies unchanged.
+TP_RC=0
+TP_OUT=$(WRIT_DIR_ABS="$WRIT_DIR" python3 "$WRIT_DIR/bin/lib/test_paths.py" find-test "$FILE" 2>&1) || TP_RC=$?
+if [ "$TP_RC" -ne 0 ]; then
+    DENY="ENF-PROC-TDD-001: the test-first check could not run for '$FILE' (test_paths.py find-test exited $TP_RC): $TP_OUT"
+    log_gate_decision "test-first" "deny" "$DENY" "$FILE"
+    emit_deny "$DENY"
+    exit 0
+fi
+if [ -n "$TP_OUT" ]; then
+    TP_DECISION=$(printf '%s\n' "$TP_OUT" | sed -n 1p)
+    TP_REASON=$(printf '%s\n' "$TP_OUT" | sed -n 2p)
+    if [ "$TP_DECISION" = "deny" ]; then
+        log_gate_decision "test-first" "deny" "$TP_REASON" "$FILE"
+        emit_deny "$TP_REASON"
+    else
+        log_gate_decision "test-first" "allow" "$TP_REASON" "$FILE"
+    fi
+    exit 0
+fi
+
 DENY=$(WRIT_DIR_ABS="$WRIT_DIR" python3 - "$FILE" <<'PY'
 import os, re, sys
 f = sys.argv[1]

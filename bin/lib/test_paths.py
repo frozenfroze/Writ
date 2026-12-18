@@ -6,6 +6,8 @@ to its test, and how to invoke the test runner. Consumed by the bash hooks
 (writ-mark-pending-test.sh, writ-run-pending-tests.sh) via the CLI surface.
 
 Configuration precedence:
+  0. <git root of the file>/.claude/writ.json; a pattern with a `root` key reads
+     its globs from <git root>/<root>/ (see find_test for the gate's use)
   1. <cwd>/.claude/writ.json (project-local)
   2. <skill>/bin/lib/test-paths-defaults.json (bundled)
 
@@ -18,6 +20,8 @@ CLI:
   match-test  <file>          -> first matching pattern name, or empty
   resolve-test <src-file>     -> absolute test path if it exists, or empty
   runner-for  <test-file>     -> two lines: command, config-file (or empty)
+  find-test   <src-file>      -> two lines: allow|deny, reason; empty when the
+                                 file's git root has no .claude/writ.json
 
 Always exits 0 on the CLI; bash callers treat empty stdout as no-match.
 """
@@ -78,9 +82,75 @@ def _any_glob_matches(file_path: str, globs: list[str]) -> bool:
     return any(fnmatch.fnmatch(file_path, g) for g in globs)
 
 
+# ── Project settings at the git root ────────────────────────────────────────
+# A pattern that carries a `root` key is ROOTED: its globs are read from
+# <git root>/<root>/, `**` spans folders and `*` stays inside one. A pattern
+# without `root` keeps the original absolute-path fnmatch semantics.
+
+DEFAULT_ASSERT_MARKERS = r"\b(assert|expect|should|test_)\w*"
+_SPEC_RE = re.compile(r"""['"`](\.{1,2}/[^'"`\s]*)['"`]""")
+_WALK_SKIP = {".git", "node_modules"}
+
+
+def find_git_root(file_path: str) -> Path | None:
+    """The nearest folder at or above the file holding `.git` (a folder, or a file in a worktree)."""
+    p = Path(os.path.abspath(file_path)).parent
+    for d in (p, *p.parents):
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def load_project_config(file_path: str) -> dict | None:
+    """Config from <git root>/.claude/writ.json, with `_base` set to the git root; None if absent."""
+    root = find_git_root(file_path)
+    if root is None or not (root / ".claude" / "writ.json").is_file():
+        return None
+    config = load_config(root)
+    config["_base"] = str(root)
+    return config
+
+
+def _glob_re(glob: str) -> re.Pattern:
+    out, i = "", 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif glob.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif glob[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif glob[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(glob[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def _pattern_base(pat: dict, config: dict) -> str | None:
+    base = config.get("_base")
+    if "root" not in pat or base is None:
+        return None
+    return os.path.normpath(os.path.join(base, pat.get("root") or ""))
+
+
+def _rel_in(pbase: str, file_path: str) -> str | None:
+    rel = os.path.relpath(os.path.abspath(file_path), pbase).replace(os.sep, "/")
+    return None if rel == ".." or rel.startswith("../") else rel
+
+
+def _pat_matches(pat: dict, file_path: str, key: str, config: dict) -> bool:
+    globs = pat.get(key, []) or []
+    pbase = _pattern_base(pat, config)
+    if pbase is None:
+        return _any_glob_matches(file_path, globs)
+    rel = _rel_in(pbase, file_path)
+    return rel is not None and any(_glob_re(g).match(rel) for g in globs)
+
+
 def _matches_any_test_glob(file_path: str, config: dict) -> bool:
     for pat in config.get("patterns", []):
-        if _any_glob_matches(file_path, pat.get("test_match", [])):
+        if _pat_matches(pat, file_path, "test_match", config):
             return True
     return False
 
@@ -95,14 +165,14 @@ def match_src(file_path: str, config: dict) -> str:
     if _matches_any_test_glob(file_path, config):
         return ""
     for pat in config.get("patterns", []):
-        if _any_glob_matches(file_path, pat.get("src_match", [])):
+        if _pat_matches(pat, file_path, "src_match", config):
             return pat.get("name", "")
     return ""
 
 
 def match_test(file_path: str, config: dict) -> str:
     for pat in config.get("patterns", []):
-        if _any_glob_matches(file_path, pat.get("test_match", [])):
+        if _pat_matches(pat, file_path, "test_match", config):
             return pat.get("name", "")
     return ""
 
@@ -128,20 +198,144 @@ def resolve_test(src_path: str, config: dict) -> str:
     pat = _find_pattern(config, name)
     if not pat:
         return ""
+    for kind in _proof_kinds(pat):
+        if kind == "import":
+            result = _import_proof(pat, src_path, config)
+        else:
+            result = _mirror_path(pat, src_path, config)
+            result = result if result and os.path.isfile(result) else ""
+        if result:
+            return result
+    return ""
+
+
+def _mirror_path(pat: dict, src_path: str, config: dict) -> str:
+    """The test path src_to_test_regex maps src_path to; from the pattern root when rooted."""
     regex = pat.get("src_to_test_regex")
     template = pat.get("src_to_test_replace")
     if not regex or not template:
         return ""
-    m = re.match(regex, src_path)
+    pbase = _pattern_base(pat, config)
+    subject = _rel_in(pbase, src_path) if pbase is not None else src_path
+    m = re.match(regex, subject or "")
     if not m:
         return ""
 
     def _sub(token: re.Match) -> str:
-        idx = int(token.group(1))
-        return m.group(idx)
+        return m.group(int(token.group(1))) or ""
 
     result = re.sub(r"\{(\d+)\}", _sub, template)
-    return result if os.path.isfile(result) else ""
+    return os.path.join(pbase, result) if pbase is not None else result
+
+
+def _resolve_spec(test_dir: str, spec: str, pat: dict) -> set[str]:
+    """Files a relative import specifier can name, by the pattern's import settings."""
+    ext_map = pat.get("import_extensions") or {}
+    known = sorted({*ext_map, *(e for exts in ext_map.values() for e in exts)})
+    target = os.path.normpath(os.path.join(test_dir, spec))
+    stem, ext = os.path.splitext(target)
+    found = {target}
+    found.update(stem + e for e in ext_map.get(ext, []))
+    if not ext:
+        found.update(target + e for e in known)
+    for name in pat.get("import_index") or []:
+        found.add(os.path.join(target, name))
+        found.update(os.path.join(target, name + e) for e in known)
+    return found
+
+
+def _walk_roots(pbase: str, globs: list[str]) -> list[str]:
+    """The literal folder in front of each glob, so the walk stays inside the test folders."""
+    roots = set()
+    for g in globs:
+        head = []
+        for part in g.split("/")[:-1]:
+            if any(c in part for c in "*?["):
+                break
+            head.append(part)
+        roots.add(os.path.join(pbase, *head))
+    return sorted(roots)
+
+
+def _import_proof(pat: dict, src_path: str, config: dict,
+                  markers: re.Pattern | None = None) -> str:
+    """A test under the pattern's test_match, with assertion markers, that imports src_path."""
+    pbase = _pattern_base(pat, config) or str(config.get("_base") or Path.cwd())
+    target = os.path.abspath(src_path)
+    globs = pat.get("test_match", []) or []
+    test_res = [_glob_re(g) for g in globs]
+    markers = markers or re.compile(pat.get("assert_markers") or DEFAULT_ASSERT_MARKERS)
+    seen = set()
+    for walk_root in _walk_roots(pbase, globs):
+        for dirpath, dirnames, filenames in os.walk(walk_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in _WALK_SKIP)
+            for fn in sorted(filenames):
+                path = os.path.join(dirpath, fn)
+                rel = _rel_in(pbase, path)
+                if path in seen or rel is None or not any(r.match(rel) for r in test_res):
+                    continue
+                seen.add(path)
+                try:
+                    text = Path(path).read_text(errors="replace")
+                except OSError:
+                    continue
+                if not markers.search(text):
+                    continue
+                for spec in _SPEC_RE.findall(text):
+                    if target in _resolve_spec(dirpath, spec, pat):
+                        return path
+    return ""
+
+
+def find_test(src_path: str, config: dict) -> tuple[str, str]:
+    """("allow"|"deny", reason) for writing src_path, from a project config's patterns."""
+    target = os.path.abspath(src_path)
+    shown = os.path.relpath(target, config.get("_base") or os.getcwd())
+    for pat in config.get("patterns", []):
+        if _pat_matches(pat, target, "test_match", config):
+            return ("allow", f"test file (pattern '{pat.get('name', '')}'), not gated")
+    pat = next((p for p in config.get("patterns", [])
+                if _pat_matches(p, target, "src_match", config)), None)
+    if pat is None:
+        return ("allow", f"'{shown}' is not a source file under any .claude/writ.json pattern")
+    name = pat.get("name", "")
+    if _pat_matches(pat, target, "exempt", config):
+        return ("allow", f"'{shown}' is exempt by pattern '{name}'")
+    markers = re.compile(pat.get("assert_markers") or DEFAULT_ASSERT_MARKERS)
+    wanted = []
+    for kind in _proof_kinds(pat):
+        test = _mirror_proof(pat, target, config, markers) if kind == "mirror" \
+            else _import_proof(pat, target, config, markers)
+        if test:
+            return ("allow", f"proved by {test} (pattern '{name}', proof {kind})")
+        if kind == "mirror":
+            expected = _mirror_path(pat, target, config)
+            shown_expected = os.path.relpath(expected, config.get("_base") or os.getcwd()) \
+                if expected else "(no src_to_test_regex match)"
+            wanted.append(f"a test file with assertions at {shown_expected}")
+        else:
+            where = ", ".join(os.path.join(pat.get("root") or "", g)
+                              for g in pat.get("test_match", []))
+            wanted.append(f"a test with assertions that imports it, in {where}")
+    return ("deny", f"ENF-PROC-TDD-001: writing '{shown}' requires "
+                    f"{' or '.join(wanted)} (pattern '{name}').")
+
+
+def _proof_kinds(pat: dict) -> list[str]:
+    """The pattern's proof setting as a list: "mirror" (the default), "import", or both."""
+    proof = pat.get("proof") or "mirror"
+    return list(proof) if isinstance(proof, list) else [proof]
+
+
+def _mirror_proof(pat: dict, src_path: str, config: dict, markers: re.Pattern) -> str:
+    """The mirrored test path when it exists and has assertion markers, else empty."""
+    expected = _mirror_path(pat, src_path, config)
+    if not expected or not os.path.isfile(expected):
+        return ""
+    try:
+        return expected if markers.search(Path(expected).read_text(errors="replace")) else ""
+    except OSError:
+        return ""
 
 
 # PHPUnit cache root. /tmp because a Magento checkout's own directory is often not
@@ -194,6 +388,9 @@ def runner_for(
     if not pat:
         return ("", "")
     cmd = _substitute_session_cache(pat.get("runner_command", ""), session_id)
+    pbase = _pattern_base(pat, config)
+    if pbase is not None and cmd:
+        cmd = "cd '" + pbase.replace("'", "'\\''") + "' && " + cmd
     cfg_rel = pat.get("runner_config_file", "") or ""
     cfg_abs = ""
     if cfg_rel:
@@ -222,11 +419,22 @@ def main(argv: list[str]) -> int:
     p_rf.add_argument("--session", default="",
                       help="session id, for the per-session PHPUnit cache directory")
 
+    p_ft = sub.add_parser("find-test")
+    p_ft.add_argument("file")
+
     args = ap.parse_args(argv)
     cwd = Path.cwd()
-    config = load_config(cwd)
+    project = load_project_config(args.file)
+    config = project if project is not None else load_config(cwd)
 
-    if args.cmd == "match-src":
+    if args.cmd == "find-test":
+        writ_dir = os.environ.get("WRIT_DIR_ABS", "").rstrip("/")
+        inside_writ = writ_dir and os.path.abspath(args.file).startswith(writ_dir + os.sep)
+        if project is not None and not inside_writ:
+            decision, reason = find_test(args.file, project)
+            print(decision)
+            print(reason)
+    elif args.cmd == "match-src":
         print(match_src(args.file, config))
     elif args.cmd == "match-test":
         print(match_test(args.file, config))
