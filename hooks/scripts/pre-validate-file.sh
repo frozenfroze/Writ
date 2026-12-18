@@ -122,6 +122,9 @@ if [ "$lang" = "unknown" ]; then exit 0; fi
 PROJECT_ROOT=$(detect_project_root "$FILE")
 
 # Run analysis on the temp file
+# WRIT_PREWRITE tells analyzers that check a whole project (Rust's cargo check) to judge
+# only the file they are given, since the proposed content is not on disk yet.
+export WRIT_PREWRITE=1
 OUTPUT=$("$SKILL_DIR/bin/run-analysis.sh" --project-root "$PROJECT_ROOT" "$TMPFILE" 2>&1)
 EXIT_CODE=$?
 

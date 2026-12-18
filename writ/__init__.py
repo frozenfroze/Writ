@@ -1,3 +1,3 @@
 """Writ: Hybrid RAG knowledge retrieval service for AI coding rule enforcement."""
 
-__version__ = "1.12.0+frozenfroze.2"
+__version__ = "1.12.0+frozenfroze.3"

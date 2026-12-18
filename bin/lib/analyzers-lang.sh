@@ -224,8 +224,43 @@ print(json.dumps({
   fi
 }
 
+analyze_rust_syntax() {
+  local file="$1"
+  command -v rustfmt &>/dev/null || return 0
+  local edition="2021"
+  if [ -n "$PROJECT_ROOT" ] && [ -f "$PROJECT_ROOT/Cargo.toml" ]; then
+    edition=$(sed -n 's/^[[:space:]]*edition[[:space:]]*=[[:space:]]*"\([0-9]*\)".*/\1/p' \
+      "$PROJECT_ROOT/Cargo.toml" | head -1)
+    [ -n "$edition" ] || edition="2021"
+  fi
+  # Read from stdin so rustfmt parses this file only and never opens `mod x;` children.
+  local output
+  output=$(rustfmt --edition "$edition" --emit stdout < "$file" 2>&1 >/dev/null) || true
+  python3 -c '
+import json, re, sys
+file, output = sys.argv[1], sys.argv[2]
+message = None
+for line in output.splitlines():
+    if line.startswith("error"):
+        message = line.split(":", 1)[1].strip() if ":" in line else line
+        continue
+    m = re.match(r"\s*-->\s*<stdin>:(\d+):\d+", line)
+    if m and message:
+        print(json.dumps({"file": file, "line": int(m.group(1)), "severity": "error",
+                          "rule": "ENF-POST-007", "tool": "rustfmt", "message": message}))
+        message = None
+' "$file" "$output" 2>/dev/null
+}
+
 analyze_rust() {
   local file="$1"
+  # Before a write, cargo check would compile the crate on disk, not the proposed file,
+  # so a crate already broken on disk refused every write, the repairing one included.
+  # Pre-write judges the given file's syntax alone; the full check runs after the write.
+  if [ "${WRIT_PREWRITE:-}" = "1" ]; then
+    analyze_rust_syntax "$file"
+    return
+  fi
   if command -v cargo &>/dev/null && [ -n "$PROJECT_ROOT" ]; then
     local output
     output=$(cd "$PROJECT_ROOT" && cargo check --message-format=json 2>/dev/null) || true
