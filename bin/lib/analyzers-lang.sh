@@ -141,15 +141,27 @@ analyze_js_ts() {
   local eslint=$(find_tool "$PROJECT_ROOT" "node_modules/.bin/eslint" "eslint")
   if [ -n "$eslint" ]; then
     local output
-    output=$("$eslint" "$file" --format=json 2>/dev/null) || true
+    # Before a write, $file is a copy in /tmp. ESLint picks its config by the linted file's
+    # path, so the copy got no parser settings and valid code was refused. Lint the text
+    # under its real path, from the project root (flat config is looked up from there), and
+    # report parse errors only: the full lint runs after the write.
+    if [ "${WRIT_PREWRITE:-}" = "1" ] && [ -n "${WRIT_PREWRITE_TARGET:-}" ]; then
+      output=$(cd "${PROJECT_ROOT:-.}" && "$eslint" --stdin \
+        --stdin-filename "$WRIT_PREWRITE_TARGET" --format=json < "$file" 2>/dev/null) || true
+    else
+      output=$("$eslint" "$file" --format=json 2>/dev/null) || true
+    fi
 
     python3 -c '
-import json, sys
+import json, os, sys
 file, output = sys.argv[1], sys.argv[2]
+prewrite = os.environ.get("WRIT_PREWRITE") == "1"
 try:
     data = json.loads(output)
     for result in data:
         for msg in result.get("messages", []):
+            if prewrite and not msg.get("fatal"):
+                continue
             sev = "error" if msg.get("severity", 0) == 2 else "warning"
             rule_id = msg.get("ruleId", "unknown")
             print(json.dumps({
