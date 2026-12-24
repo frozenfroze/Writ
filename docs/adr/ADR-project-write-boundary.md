@@ -1,6 +1,7 @@
 # ADR: an approved plan authorizes writes to ITS project, plus what its `## Files` declares
 
-Status: accepted (cycle N, 2026-09-02)
+Status: accepted (cycle N, 2026-09-02); revised 2026-12-24: three more exempt folders (see
+"Revision: folders that need no declaration")
 
 ## Context
 The write gate was measured directly, one envelope at a time, before anything was designed.
@@ -27,8 +28,8 @@ measured behaviour exactly as measured.
 ## Decision
 One predicate, `writ/session/project_boundary.py`, wired into `writ/session/gates.py` at
 three call sites. A write is in bounds when its resolved path is inside the resolved project
-root, OR inside the OS scratch zone, OR equal to a path the approved plan's `## Files`
-section declares as an absolute (or `~`-prefixed) path.
+root, OR inside one of the exempt folders listed in the revision below, OR equal to a path
+the approved plan's `## Files` section declares as an absolute (or `~`-prefixed) path.
 
 The predicate guards ONLY arms that were about to ALLOW: the exclusion allow and the
 both-approved allow in `_check_work_gate`, and a new arm in `_check_exempt_write` between
@@ -59,6 +60,37 @@ role-scope ADR's property that the scope is a function of the role alone. The ar
 `cache_source == "subagent_start"`, and its root comes from the PARENT's cache through
 `parent_session_id`, because a sub-agent cache deliberately does not stamp `project_root`.
 
+## Revision: folders that need no declaration
+The first version exempted the OS temporary directory and the project's own memory folder.
+That refused writes agents are told to make, for three reasons: on macOS the OS temporary
+directory is under `/var/folders`, so Claude Code's scratchpad under `/private/tmp` was never
+exempt; a session rooted in a worktree could write neither its workspace's memory folder nor
+its shared feature plans; and the memory folder name was derived wrongly for a path holding a
+space or an underscore. The exempt folders are now:
+
+- **The OS temporary directory**, stamped at `mode set` as `scratch_zone`.
+- **Claude Code's temp folder**, stamped at `mode set` as `claude_temp_zone`: `claude-<uid>`
+  under `CLAUDE_CODE_TMPDIR` when that is set, else under `/tmp` on macOS and under the OS
+  temporary directory elsewhere. A relative override or a system without user ids stamps
+  nothing.
+- **The memory folders** of the project root and of the workspace root, files directly in
+  them only. The name is encoded as Claude Code encodes it: every character that is not an
+  ASCII letter or digit becomes `-`. A name over 200 characters gets no exemption.
+- **The workspace root's shared plan folders**, `.claude/plans/<feature>/` at any depth. A
+  folder named like a session id is one session's own plan and stays refused, and so does a
+  file directly in `plans/`.
+
+The workspace root is read from the project root's path alone: the folder that holds the
+outermost `.worktrees`. A project that is not below one has no workspace root.
+
+The exemption lifts the boundary's refusal and grants nothing. A declared role scope still
+judges first and the work gate still judges after, so before approval the two temp folders
+take any file (through the scratch arm, after the drift check), while the memory and shared
+plan folders take only what the exclusion list matches. Links do not carry an exemption to
+another place: the target is resolved before it is compared, and a Claude Code temp,
+`projects`, encoded, `memory` or `plans` folder that is itself a symbolic link exempts
+nothing. `~/.claude` may be a link, as before.
+
 ## Alternatives considered
 - **Containment alone, with no escape.** Rejected on evidence, not on principle: the five
   categories of out-of-project write were enumerated BEFORE choosing, and one of them is
@@ -87,8 +119,12 @@ role-scope ADR's property that the scope is a function of the role alone. The ar
   mechanism the user already operates once per cycle: no new command, no flag, no config
   file.
 - **A literal `/tmp/claude-<uid>` prefix for the scratch zone.** Rejected as a name
-  recognizer. The mechanism is "ephemeral storage the OS designates", so the zone is
-  `tempfile.gettempdir()`, resolved ONCE at `mode set` and stamped into the session cache,
+  recognizer, and REVISED 2026-12-24: that folder is now exempt, as a second stamped zone
+  beside the OS one. The rejection assumed the OS temporary directory covers the scratchpad,
+  which is false on macOS. What was rejected stays rejected, a name matched at write time:
+  the folder is derived once, at `mode set`, from Claude Code's documented layout. For the OS
+  zone the original reasoning holds. The mechanism is "ephemeral storage the OS designates",
+  so the zone is `tempfile.gettempdir()`, resolved ONCE at `mode set` and stamped into the session cache,
   not resolved at write time (see the divergence bullet in Consequences). That same
   reasoning is what later ruled out a hardcoded `/tmp` FALLBACK for a cache carrying no
   stamp: a default spelled as a name is the same name recognizer wearing a different hat.
@@ -113,7 +149,7 @@ role-scope ADR's property that the scope is a function of the role alone. The ar
   the escape named. `~/.claude/agents/*.md` are symlinks into `<skill>/agents`, so `realpath`
   lands inside the Writ repo and they stay writable from a Writ session while being refused
   from another project. Both are the intended tightening.
-- **The exempt zone is skipped when the project root is itself inside it.** A project living
+- **A temp folder is skipped when the project root is itself inside it.** A project living
   in the temp directory would otherwise exempt every sibling beside it. That guard is also
   what keeps the predicate's own test file non-vacuous: pytest's `tmp_path` is inside the
   temp directory, so a fixture rooting a project there has the exemption inert by
@@ -122,8 +158,8 @@ role-scope ADR's property that the scope is a function of the role alone. The ar
   explicitly monkeypatched zone.
 - **Cost per write, measured rather than asserted.** The dominant case, an in-project write,
   costs one `resolve_project_root` marker walk, two `realpath` calls and one prefix
-  comparison, and ZERO extra file reads: the plan is opened only after containment and the
-  scratch zone have both failed. Pinned by a test that patches `locators._find_plan_md` to
+  comparison, and ZERO extra file reads: the plan is opened only after containment and every
+  exempt folder have failed. Pinned by a test that patches `locators._find_plan_md` to
   raise on any call beyond the one `approved_gates_for_plan` already needs.
 - **Resolution is `realpath` on BOTH sides.** Resolving only the target would refuse
   legitimate writes under a project root recorded by its symlink spelling; resolving neither
@@ -197,15 +233,19 @@ role-scope ADR's property that the scope is a function of the role alone. The ar
 - **An absent stamp FAILS CLOSED, and there is no live fallback.** `scratch_zone("")`
   returns `""` and the exemption is off for that session. Three reasons: the divergence can
   only convert a DENY into an ALLOW, so absence belongs on the deny side; absence here
-  removes an EXEMPTION rather than the only JUDGE, so containment, the project's own memory
-  directory and the approved plan's `## Files` still decide the write and this is not the
+  removes an EXEMPTION rather than the only JUDGE, so containment, the memory and shared plan
+  folders and the approved plan's `## Files` still decide the write and this is not the
   deadlock `boundary_root`'s abstain avoids; and a hardcoded default is barred by the
   name-recognizer rejection above. It reaches only a cache carrying a `project_root` but no
   `scratch_zone`, which is a cache written before the field existed; any `mode set` or
   `mode init` re-stamps. Because `_SCRATCH` ("paths under the OS temporary directory need no
   declaration") is FALSE in that state, `boundary_refusal` takes the resolved zone as a
   REQUIRED parameter and selects a sentence that names the repair instead, so the reader is
-  not sent in a circle by a refusal that names no way out.
+  not sent in a circle by a refusal that names no way out. `claude_temp_zone` follows the same
+  rule, and the refusal has one sentence per temp folder: exempt, not recorded, a symbolic
+  link, or holding the project. A sub-agent is told that its main session runs the repair and
+  that it must not, because a sub-agent that sets a mode grants itself authority its
+  dispatcher never held.
 - **The pre-existing basename-only `plan.md` / `capabilities.md` allow is untouched.** It
   lets a write to another project's `plan.md` through. Orthogonal, and fixing it changes a
   different arm.

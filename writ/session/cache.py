@@ -301,6 +301,9 @@ def _default_cache() -> dict:
         # turns it into a fail-closed abstain instead of a live fallback that would
         # reinstate the divergence in the one state nobody inspects.
         "scratch_zone": "",
+        # Claude Code's own temp folder, stamped beside scratch_zone by the same function
+        # (mode_engine.claude_temp_stamp) and for the same reason. "" means no exemption.
+        "claude_temp_zone": "",
         # Program item 7c: this agent's streak of IDENTICAL failures per tool, keyed
         # "<agent id or main>|<tool>" -> {count, input_hash, tool, agent, last_failed_at}.
         # Written only by bin/lib/writ_tool_failure.py (PostToolUseFailure extends it, a

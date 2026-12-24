@@ -47,7 +47,20 @@ _TARGET_LABELS = (
     "another project's memory dir",
     "global claude settings",
     "plainly outside everything",
+    "claude code temp folder",
+    "the workspace's memory dir",
+    "a shared feature folder note",
+    "a session-ID folder note",
 )
+
+# The rows a write is allowed for before any approval, with no plan declaration.
+_NEW_FOLDER_LABELS = (
+    "claude code temp folder",
+    "the workspace's memory dir",
+    "a shared feature folder note",
+)
+
+_SESSION_ID_FOLDER = "b8da0577-4e8e-4410-a9a1-f490b4df4f3f"
 
 # The two mutations, as the exact shipped text. `_mutant_hook` asserts the replacement
 # changed the source, so if either block is reworded these pins fail loudly instead of
@@ -69,11 +82,15 @@ def _imp(name):
 
 @pytest.fixture()
 def doors(tmp_path, monkeypatch) -> SimpleNamespace:
-    """One project, one HOME, one scratch zone, and two doors that read all three alike."""
+    """One project in a workspace's worktree, one HOME, one scratch zone, one Claude Code
+    temp folder, and two doors that read them all alike."""
     cache, logs = tmp_path / "cache", tmp_path / "logs"
-    root, home = tmp_path / "proj", tmp_path / "home"
+    ws, home = tmp_path / "ws", tmp_path / "home"
+    root = ws / ".worktrees" / "bugfix" / "proj"
+    claude_temp = tmp_path / "cctmp" / f"claude-{os.getuid()}"
     zone, other, elsewhere = tmp_path / "osscratch", tmp_path / "other-proj", tmp_path / "elsewhere"
-    for d in (cache, logs, root / "src", home / ".claude", zone, other, elsewhere):
+    for d in (cache, logs, root / "src", home / ".claude", zone, other, elsewhere,
+              claude_temp):
         d.mkdir(parents=True, exist_ok=True)
     (root / ".git").mkdir()
 
@@ -100,17 +117,23 @@ def doors(tmp_path, monkeypatch) -> SimpleNamespace:
     # different `TMPDIR` values.
     monkeypatch.setenv("TMPDIR", str(zone))
     monkeypatch.setattr(tempfile, "tempdir", str(zone))
+    # Points away from the stamped folder, so a door that resolved it live would disagree.
+    monkeypatch.setenv("CLAUDE_CODE_TMPDIR", str(elsewhere))
 
     locators = _imp("writ.session.locators")
     memory = locators._project_transcript_dir(
         os.path.realpath(str(root)), home / ".claude") / "memory"
     other_memory = locators._project_transcript_dir(
         os.path.realpath(str(other)), home / ".claude") / "memory"
-    for d in (memory, other_memory):
+    ws_memory = locators._project_transcript_dir(
+        os.path.realpath(str(ws)), home / ".claude") / "memory"
+    for d in (memory, other_memory, ws_memory):
         d.mkdir(parents=True, exist_ok=True)
 
     return SimpleNamespace(root=root, home=home, zone=zone, elsewhere=elsewhere,
                            logs=logs, memory=memory, other_memory=other_memory,
+                           ws_memory=ws_memory, plans=ws / ".claude" / "plans",
+                           claude_temp=Path(os.path.realpath(str(claude_temp))),
                            env=dict(os.environ))
 
 
@@ -126,6 +149,10 @@ def _targets(d: SimpleNamespace) -> dict[str, str]:
         "another project's memory dir": str(d.other_memory / "MEMORY.md"),
         "global claude settings": str(d.home / ".claude" / "settings.json"),
         "plainly outside everything": str(d.elsewhere / "thing.py"),
+        "claude code temp folder": str(d.claude_temp / "scratchpad" / "probe.py"),
+        "the workspace's memory dir": str(d.ws_memory / "MEMORY.md"),
+        "a shared feature folder note": str(d.plans / "feat" / "progress.md"),
+        "a session-ID folder note": str(d.plans / _SESSION_ID_FOLDER / "notes.md"),
     }
 
 
@@ -134,20 +161,21 @@ def _seed(sid: str, payload: dict) -> None:
     cache._write_cache(sid, payload)
 
 
-def _pre_approval(root: str, zone: str) -> dict:
+def _pre_approval(root: str, zone: str, claude_temp: str) -> dict:
     return {"mode": "work", "current_phase": None, "gates_approved": [],
             "gates_approved_plan": {}, "project_root": root, "scratch_zone": zone,
-            "is_subagent": False}
+            "claude_temp_zone": claude_temp, "is_subagent": False}
 
 
-def _post_approval(root: str, zone: str) -> dict:
+def _post_approval(root: str, zone: str, claude_temp: str) -> dict:
     """Both gates approved, bound to "no plan.md at all": plan_md_hash is None on both sides
     of approved_gates_for_plan's comparison, which its docstring calls genuinely equal, so
     the state needs no plan file. Same shape as tests/test_project_boundary.py's fixture."""
     return {"mode": "work", "current_phase": "implementation",
             "gates_approved": ["phase-a", "test-skeletons"],
             "gates_approved_plan": {"phase-a": None, "test-skeletons": None},
-            "project_root": root, "scratch_zone": zone, "is_subagent": False}
+            "project_root": root, "scratch_zone": zone,
+            "claude_temp_zone": claude_temp, "is_subagent": False}
 
 
 def _write_door(sid: str, target: str) -> bool:
@@ -250,7 +278,7 @@ def test_the_scratch_zone_is_allowed_pre_approval_on_both_doors(doors) -> None:
     for the Bash half exactly as `_bash_door` does everywhere else in this file.
     """
     sid = f"parity-{uuid.uuid4().hex[:8]}"
-    _seed(sid, _pre_approval(str(doors.root), str(doors.zone)))
+    _seed(sid, _pre_approval(str(doors.root), str(doors.zone), str(doors.claude_temp)))
     targets = _targets(doors)
 
     zone_target = targets["os scratch zone"]
@@ -278,12 +306,23 @@ def test_the_scratch_zone_is_allowed_pre_approval_on_both_doors(doors) -> None:
     )
 
 
+@pytest.mark.parametrize("label", _NEW_FOLDER_LABELS)
+def test_the_new_folders_are_allowed_on_both_doors(doors, label) -> None:
+    """The direction as well as the agreement: two doors that both refuse also agree."""
+    sid = f"parity-{uuid.uuid4().hex[:8]}"
+    _seed(sid, _pre_approval(str(doors.root), str(doors.zone), str(doors.claude_temp)))
+    target = _targets(doors)[label]
+    bash_allow, decision = _bash_door(doors.env, sid, str(doors.root), target)
+    assert bash_allow is True, f"the Bash door refused {target!r}: {decision!r}"
+    assert _write_door(sid, target) is True, f"the Write door refused {target!r}"
+
+
 @pytest.mark.parametrize("state", ["pre_approval", "post_approval"])
 @pytest.mark.parametrize("label", _TARGET_LABELS)
 def test_the_two_doors_agree(doors, state, label) -> None:
     sid = f"parity-{uuid.uuid4().hex[:8]}"
-    _seed(sid, _pre_approval(str(doors.root), str(doors.zone)) if state == "pre_approval"
-          else _post_approval(str(doors.root), str(doors.zone)))
+    build = _pre_approval if state == "pre_approval" else _post_approval
+    _seed(sid, build(str(doors.root), str(doors.zone), str(doors.claude_temp)))
     target = _targets(doors)[label]
     # Bash first: the Write door's deny path mutates the cache (denial_counts), and running
     # the doors in this order keeps the Bash verdict independent of that write.
@@ -302,7 +341,7 @@ def test_the_harness_produces_both_verdicts(doors) -> None:
     list the parametrization walks to the table's own keys."""
     assert set(_targets(doors)) == set(_TARGET_LABELS)
     sid = f"parity-{uuid.uuid4().hex[:8]}"
-    _seed(sid, _post_approval(str(doors.root), str(doors.zone)))
+    _seed(sid, _post_approval(str(doors.root), str(doors.zone), str(doors.claude_temp)))
     inside = str(doors.root / "src" / "app.py")
     outside = str(doors.elsewhere / "thing.py")
     assert _bash_door(doors.env, sid, str(doors.root), inside)[0] is True
@@ -322,7 +361,7 @@ def test_an_out_of_repo_target_reaches_the_gate_and_records_it(doors) -> None:
     than reading the buffer file.
     """
     sid = f"parity-{uuid.uuid4().hex[:8]}"
-    _seed(sid, _post_approval(str(doors.root), str(doors.zone)))
+    _seed(sid, _post_approval(str(doors.root), str(doors.zone), str(doors.claude_temp)))
     target = str(doors.memory / "MEMORY.md")
     allow, _decision = _bash_door(doors.env, sid, str(doors.root), target)
     assert allow is True
@@ -344,7 +383,7 @@ def test_the_parity_property_goes_red_without_the_fix(doors, tmp_path, name, mut
     which the Write door refuses through the BOUNDARY rather than through the work gate, so
     the disagreement is attributable to this fix and not to mode state."""
     sid = f"parity-{uuid.uuid4().hex[:8]}"
-    _seed(sid, _post_approval(str(doors.root), str(doors.zone)))
+    _seed(sid, _post_approval(str(doors.root), str(doors.zone), str(doors.claude_temp)))
     target = str(doors.other_memory / "MEMORY.md")
     script = _mutant_hook(tmp_path, name, mutate)
     bash_allow, _decision = _bash_door(doors.env, sid, str(doors.root), target, script=script)

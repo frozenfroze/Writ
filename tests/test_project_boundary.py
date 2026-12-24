@@ -1315,9 +1315,9 @@ class TestProjectMemoryDirectoryIsExempt:
     project_boundary's attribute would not reach the bound name.
 
     The memory dir is DERIVED here with the production function rather than spelled out, so
-    the two directions cannot drift; the encoding itself has exactly one literal pin, at
-    tests/test_decision_memory_harvester.py::TestPureFunctions::
-    test_project_transcript_dir_encoding, and is deliberately not restated.
+    the two directions cannot drift; the encoding itself is pinned literally in
+    tests/test_decision_memory_harvester.py::TestPureFunctions, and is deliberately not
+    restated.
     """
 
     def _memory_dir(self, root, home) -> Path:

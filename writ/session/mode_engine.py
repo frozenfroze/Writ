@@ -318,6 +318,25 @@ def _clear_gate_artifacts(project_root: str | None, session_id: str | None) -> N
         pass
 
 
+def claude_temp_stamp() -> str:
+    """Claude Code's temp folder for this process, or "" when it cannot be named.
+
+    It is `claude-<uid>` under CLAUDE_CODE_TMPDIR when that is set, else under `/tmp` on
+    macOS and the OS temp directory elsewhere. Only the base is resolved: a `claude-<uid>`
+    that is itself a symbolic link is recorded as it is, and
+    project_boundary.claude_temp_zone then refuses it. A relative override or a system
+    without user ids records "", which means no exemption.
+    """
+    if not hasattr(os, "getuid"):
+        return ""
+    base = os.environ.get("CLAUDE_CODE_TMPDIR", "")
+    if not base:
+        base = "/tmp" if sys.platform == "darwin" else tempfile.gettempdir()
+    if not os.path.isabs(base):
+        return ""
+    return os.path.join(os.path.realpath(base), f"claude-{os.getuid()}")
+
+
 def _apply_mode_set(
     cache: dict, mode: str, is_orchestrator: bool = False, *,
     mode_source: str | None, trigger: str = "mode-set",
@@ -365,6 +384,8 @@ def _apply_mode_set(
     # for `project_root` above -- a caller that can move the whole boundary by choosing a
     # cwd is not constrained by also choosing a zone.
     cache["scratch_zone"] = os.path.realpath(tempfile.gettempdir())
+    # Claude Code's own temp folder is a second zone, stamped here for the same reason.
+    cache["claude_temp_zone"] = claude_temp_stamp()
 
     # Fresh workflow state
     new_phase = _initial_phase_for_mode(mode)

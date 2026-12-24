@@ -26,9 +26,11 @@ from writ.session.project_boundary import (
     KIND_PRE_APPROVAL,
     boundary_refusal,
     boundary_root,
+    claude_temp_zone,
     declared_absolute_paths,
     in_project_memory_dir,
     in_scratch_zone,
+    in_shared_plan_dir,
     is_contained,
     resolve_target,
     scratch_zone,
@@ -403,7 +405,7 @@ def _check_role_scope_write(session_id: str, mode, file_path: str, cache: dict) 
 
 
 def _check_project_boundary(session_id: str, mode, file_path: str, recorded_root,
-                            recorded_zone, kind: str) -> dict | None:
+                            recorded_zone, recorded_temp_zone, kind: str) -> dict | None:
     """The project-write boundary, or None when the write is in bounds or unjudgeable.
 
     IT CAN ONLY CONVERT AN ALLOW INTO A DENY. Every call site guards an arm that was about
@@ -411,11 +413,12 @@ def _check_project_boundary(session_id: str, mode, file_path: str, recorded_root
     unchanged envelope for envelope: a non-excluded path before approval still reaches
     `[ENF-GATE-PLAN]` because this is never consulted first.
 
-    THE ORDER OF THE FIVE CHECKS IS THE FILE-READ BUDGET. Containment answers the dominant
-    case (an in-project write) with one marker walk, two `realpath` calls and one prefix
-    comparison, and returns before the scratch zone is resolved or the plan is opened. The
-    memory-directory exemption is a pure derivation from the root plus one `realpath`, so it
-    too returns before any plan read. The plan is read only for an out-of-project write on
+    THE ORDER OF THE SIX CHECKS IS THE FILE-READ BUDGET: containment, the OS scratch zone,
+    Claude Code's temp folder, the memory folders, the shared plan folders, then the plan's
+    declared paths. Containment answers the dominant case (an in-project write) with one
+    marker walk, two `realpath` calls and one prefix comparison, and returns before any
+    exempt folder is resolved or the plan is opened. The four exemptions cost at most one
+    `realpath` each and open no file. The plan is read only for an out-of-project write on
     the approved arm, where `approved_gates_for_plan` has already opened it once this
     request.
 
@@ -426,28 +429,26 @@ def _check_project_boundary(session_id: str, mode, file_path: str, recorded_root
     here is an edited plan plus a FRESH approval, not the advance of a pending gate. Same
     reasoning, same shape as the role-scope deny above.
 
-    `recorded_zone` TRAVELS WITH `recorded_root`, both out of the same cache, because the
-    scratch zone is now a stamped session value rather than something either write-gate
-    process resolves for itself. It is resolved AFTER the empty-root abstain so a cache with
-    no project pays nothing for it; the cost is one `isabs` plus one `realpath` and no file
-    read. An absent zone removes the EXEMPTION only, so containment, the memory dir and the
-    declared `## Files` all still judge the write.
+    `recorded_zone` AND `recorded_temp_zone` TRAVEL WITH `recorded_root`, all out of the same
+    cache, because both temp folders are stamped session values rather than something either
+    write-gate process resolves for itself. An absent stamp removes that EXEMPTION only, so
+    every other check still judges the write.
     """
     root = boundary_root(recorded_root)
     if not root:
         return None
-    zone = scratch_zone(recorded_zone)
     target = resolve_target(file_path, root)
     if is_contained(target, root):
         return None
-    if in_scratch_zone(target, root, zone):
+    zone = scratch_zone(recorded_zone)
+    temp_zone = claude_temp_zone(recorded_temp_zone)
+    if in_scratch_zone(target, root, zone) or in_scratch_zone(target, root, temp_zone):
         return None
-    # THIS PROJECT'S OWN MEMORY DIRECTORY, on all three kinds. `~/.claude/projects/<encoded
-    # root>/memory` is the project's sidecar, derived from the root it belongs to, and an
-    # agent writes it every session: while planning, after approval, and inside a dispatch
-    # alike, which is why this is not restricted to the approved arm. It sits ahead of the
-    # declared set because it costs one string derivation and opens no plan.
-    if in_project_memory_dir(target, root):
+    # THE MEMORY AND SHARED PLAN FOLDERS, on all three kinds. Both are derived from the root
+    # they belong to, and an agent writes them while planning, after approval, and inside a
+    # dispatch alike, which is why this is not restricted to the approved arm. They sit ahead
+    # of the declared set because they open no plan.
+    if in_project_memory_dir(target, root) or in_shared_plan_dir(target, root):
         return None
     if kind == KIND_APPROVED and target in declared_absolute_paths(root, session_id):
         return None
@@ -455,7 +456,8 @@ def _check_project_boundary(session_id: str, mode, file_path: str, recorded_root
                         file_path=file_path, result="deny",
                         gate_status="project_boundary_deny", boundary_kind=kind)
     return {"can_write": False,
-            "reason": boundary_refusal(kind, file_path, target, root, zone)}
+            "reason": boundary_refusal(kind, file_path, target, root, zone, temp_zone,
+                                       str(recorded_temp_zone or ""))}
 
 
 def _check_subagent_boundary(session_id: str, mode, file_path: str, cache: dict) -> dict | None:
@@ -518,13 +520,13 @@ def _check_subagent_boundary(session_id: str, mode, file_path: str, cache: dict)
     parent_root = parent_cache.get("project_root") or ""
     if not parent_root:
         return None
-    # The zone comes out of the SAME parent-cache read as the root, so the two can never
-    # describe different parent caches. The child's own cache stamps neither, for the same
-    # reason: a sub-agent cache is not a session working the project, and inheriting either
-    # would make `rotation._sessions_claiming_project` count it as one.
-    parent_zone = parent_cache.get("scratch_zone") or ""
-    return _check_project_boundary(session_id, mode, file_path, parent_root, parent_zone,
-                                   KIND_DISPATCH)
+    # Both temp folders come out of the SAME parent-cache read as the root, so the three can
+    # never describe different parent caches. The child's own cache stamps none of them: a
+    # sub-agent cache is not a session working the project, and inheriting the root would
+    # make `rotation._sessions_claiming_project` count it as one.
+    return _check_project_boundary(session_id, mode, file_path, parent_root,
+                                   parent_cache.get("scratch_zone"),
+                                   parent_cache.get("claude_temp_zone"), KIND_DISPATCH)
 
 
 def _check_subagent_gate_inheritance(session_id: str, mode, file_path: str,
@@ -815,7 +817,7 @@ def _check_work_gate(session_id: str, mode, file_path: str, current_phase, cache
 
     THE ARM ORDER ON THE NOT-BOTH-APPROVED PATH, in the order the code checks it:
     exclusions allow (bounded by the pre-approval project boundary), then drift denies
-    with [ENF-GATE-DRIFT], then the OS SCRATCH ZONE allows with
+    with [ENF-GATE-DRIFT], then the TWO TEMP FOLDERS (OS and Claude Code) allow with
     gate_status="scratch_zone", then [ENF-GATE-PLAN], then [ENF-GATE-TEST]. The scratch
     arm sits after drift on purpose -- drift is the one refusal here that says "ALL writes
     blocked" and stays strictly stronger than every other arm -- and ahead of both gate
@@ -843,7 +845,8 @@ def _check_work_gate(session_id: str, mode, file_path: str, current_phase, cache
             # of the whole boundary, reachable before any approval.
             bounded = _check_project_boundary(session_id, mode, file_path,
                                               cache.get("project_root"),
-                                              cache.get("scratch_zone"), KIND_PRE_APPROVAL)
+                                              cache.get("scratch_zone"),
+                                              cache.get("claude_temp_zone"), KIND_PRE_APPROVAL)
             if bounded is not None:
                 return bounded
             _log_friction_event(session_id, mode, "write_attempt",
@@ -864,12 +867,12 @@ def _check_work_gate(session_id: str, mode, file_path: str, current_phase, cache
             _log_gate_denial(session_id, cache, drifted[0], file_path, reason)
             return {"can_write": False, "reason": reason}
 
-        # THE SCRATCH ZONE, IN THE PRE-APPROVAL WINDOW. `in_scratch_zone` has always
-        # SUPPRESSED the project-boundary refusal for the OS temporary directory, and its
-        # docstring states why (the harness instructs every agent to work in a scratchpad
-        # there). Suppressing a refusal is not an allow, so before this arm the write fell
-        # through to [ENF-GATE-PLAN] below, whose named action, approve the plan, does not
-        # unblock writing a scratch file. Measured live in a work-mode session with no
+        # THE TEMP FOLDERS, IN THE PRE-APPROVAL WINDOW: the OS temporary directory, and Claude
+        # Code's own, where the harness instructs every agent to keep its scratchpad.
+        # `in_scratch_zone` SUPPRESSES the project-boundary refusal for both. Suppressing a
+        # refusal is not an allow, so before this arm the write fell through to
+        # [ENF-GATE-PLAN] below, whose named action, approve the plan, does not unblock
+        # writing a scratch file. Measured live in a work-mode session with no
         # gates approved: /tmp/writ-scratch-xyz and /tmp/scratch.py both denied, on both
         # write doors. Recorded as an accepted cost in
         # docs/adr/ADR-project-write-boundary.md and now closed.
@@ -890,14 +893,16 @@ def _check_work_gate(session_id: str, mode, file_path: str, current_phase, cache
         # write. No recorded project, no exemption: absence is not a policy and today's
         # decision stands.
         #
-        # THE ZONE IS RESOLVED THE SAME WAY THE BOUNDARY RESOLVES IT TOO, out of the cache
-        # via `scratch_zone`, and it inherits the same abstain. No stamped zone means no
-        # exemption and NEVER a live `tempfile.gettempdir()`: resolving one here is exactly
-        # what let the daemon and the CLI fallback answer differently for one path.
+        # THE ZONES ARE RESOLVED THE SAME WAY THE BOUNDARY RESOLVES THEM TOO, out of the
+        # cache via `scratch_zone` and `claude_temp_zone`, and they inherit the same abstain.
+        # No stamped zone means no exemption and NEVER a live lookup: resolving one here is
+        # exactly what let the daemon and the CLI fallback answer differently for one path.
         scratch_root = boundary_root(cache.get("project_root"))
-        zone = scratch_zone(cache.get("scratch_zone"))
-        if scratch_root and zone and in_scratch_zone(
-                resolve_target(file_path, scratch_root), scratch_root, zone):
+        zones = (scratch_zone(cache.get("scratch_zone")),
+                 claude_temp_zone(cache.get("claude_temp_zone")))
+        if scratch_root and any(
+                in_scratch_zone(resolve_target(file_path, scratch_root), scratch_root, zone)
+                for zone in zones):
             _log_friction_event(session_id, mode, "write_attempt",
                                 file_path=file_path, result="allow",
                                 gate_status="scratch_zone", phase=current_phase)
@@ -931,7 +936,8 @@ def _check_work_gate(session_id: str, mode, file_path: str, current_phase, cache
     # refusal leaves exactly one `write_attempt` and not an allow followed by a deny.
     bounded = _check_project_boundary(session_id, mode, file_path,
                                       cache.get("project_root"),
-                                      cache.get("scratch_zone"), KIND_APPROVED)
+                                      cache.get("scratch_zone"),
+                                      cache.get("claude_temp_zone"), KIND_APPROVED)
     if bounded is not None:
         return bounded
     _log_friction_event(session_id, mode, "write_attempt",

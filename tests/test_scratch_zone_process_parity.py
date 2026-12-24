@@ -128,13 +128,26 @@ def _none_nests(*dirs: Path) -> bool:
     return True
 
 
-def _base_env(cache_dir: Path, log_root: Path) -> dict:
-    """The environment every `mode set` / CLI-fallback subprocess in this module shares,
-    minus `TMPDIR` (each caller sets its own). `WRIT_CACHE_DIR` is the one value all three
+def _claude_base(zone: Path) -> Path:
+    """The `CLAUDE_CODE_TMPDIR` of the process whose `TMPDIR` is `zone`: beside the zone,
+    never inside one, so a target under it can only be allowed through its own stamp."""
+    return zone.parent / f"claude-base-of-{zone.name}"
+
+
+def _claude_folder(zone: Path) -> str:
+    """The temp folder Claude Code would use in that process."""
+    return os.path.join(os.path.realpath(str(_claude_base(zone))), f"claude-{os.getuid()}")
+
+
+def _base_env(cache_dir: Path, log_root: Path, zone: Path) -> dict:
+    """The environment every `mode set` / CLI-fallback subprocess in this module runs in.
+    `TMPDIR` is `zone` and `CLAUDE_CODE_TMPDIR` is that zone's own base, so neither is ever
+    inherited from the shell that started the suite. `WRIT_CACHE_DIR` is the one value all three
     processes -- the daemon, the CLI fallback, and `mode set` -- must agree on: it is what
     makes "the same cache" a fact this module can assert rather than assume."""
     env = dict(os.environ)
-    env.pop("TMPDIR", None)
+    env["TMPDIR"] = str(zone)
+    env["CLAUDE_CODE_TMPDIR"] = str(_claude_base(zone))
     env["WRIT_CACHE_DIR"] = str(cache_dir)
     env["WRIT_LOG_ROOT"] = str(log_root)
     env["WRIT_FRICTION_LOG"] = str(log_root / "workflow-friction.log")
@@ -158,8 +171,7 @@ def _run_mode_set(project_root: Path, sid: str, cache_dir: Path, log_root: Path,
     """`python3 bin/lib/writ-session.py mode set work <sid>`, cwd=`project_root`,
     TMPDIR=`zone` -- the real command that stamps `cache["scratch_zone"]`
     (`mode_engine._apply_mode_set`, beside `cache["project_root"] = os.getcwd()`)."""
-    env = _base_env(cache_dir, log_root)
-    env["TMPDIR"] = str(zone)
+    env = _base_env(cache_dir, log_root, zone)
     return subprocess.run(
         [sys.executable, str(HELPER), "mode", "set", "work", sid],
         cwd=str(project_root), env=env, capture_output=True, text=True, timeout=30,
@@ -173,8 +185,7 @@ def _run_can_write_cli(sid: str, target: str, cache_dir: Path, log_root: Path,
     <skill>` with the tool envelope on stdin, in a subprocess whose own live TMPDIR is
     `zone`. Normalizes `cmd_can_write`'s `{"decision": ...}` shape to `{"can_write":
     bool, "reason": str|None}` so it compares directly against the daemon's response."""
-    env = _base_env(cache_dir, log_root)
-    env["TMPDIR"] = str(zone)
+    env = _base_env(cache_dir, log_root, zone)
     p = subprocess.run(
         [sys.executable, str(HELPER), "can-write", sid, "--skill-dir", str(SKILL_ROOT)],
         input=json.dumps(_envelope(target)), env=env, cwd=str(SKILL_ROOT),
@@ -221,6 +232,7 @@ def zones():
     zone_b = base / "zone-b-cli"
     for z in (zone_s, zone_a, zone_b):
         z.mkdir()
+        _claude_base(z).mkdir()
     try:
         yield SimpleNamespace(s=zone_s, a=zone_a, b=zone_b, base=base)
     finally:
@@ -254,12 +266,14 @@ def own_daemon(zones, cache_dir, tmp_path_factory):
     `start_isolated_daemon` reads `os.environ` directly and has no parameter for a
     variable it does not itself manage, so TMPDIR is set on THIS process around the
     launcher call only, in a try/finally, and restored immediately after -- no other
-    fixture in this module observes a moved default temp directory.
+    fixture in this module observes a moved default temp directory. `CLAUDE_CODE_TMPDIR`
+    is set and restored with it, to the base that belongs to `zones.a`.
     """
     tmp_dir = tmp_path_factory.mktemp("scratch-parity-daemon")
     log_root_ = tmp_dir / "logs"
-    old_tmpdir = os.environ.get("TMPDIR")
-    os.environ["TMPDIR"] = str(zones.a)
+    pinned = {"TMPDIR": str(zones.a), "CLAUDE_CODE_TMPDIR": str(_claude_base(zones.a))}
+    previous = {name: os.environ.get(name) for name in pinned}
+    os.environ.update(pinned)
     try:
         daemon = start_isolated_daemon(
             log_root=str(log_root_),
@@ -268,10 +282,11 @@ def own_daemon(zones, cache_dir, tmp_path_factory):
             tcp_readonly=True,
         )
     finally:
-        if old_tmpdir is None:
-            os.environ.pop("TMPDIR", None)
-        else:
-            os.environ["TMPDIR"] = old_tmpdir
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
     if not daemon.get("started"):
         pytest.skip(daemon["reason"])
     yield daemon
@@ -344,12 +359,9 @@ class TestTheProbeIsNonVacuous:
     def test_gettempdir_reports_three_different_directories(
         self, zones, cache_dir, log_root
     ) -> None:
-        env_s = _base_env(cache_dir, log_root)
-        env_s["TMPDIR"] = str(zones.s)
-        env_a = _base_env(cache_dir, log_root)
-        env_a["TMPDIR"] = str(zones.a)
-        env_b = _base_env(cache_dir, log_root)
-        env_b["TMPDIR"] = str(zones.b)
+        env_s = _base_env(cache_dir, log_root, zones.s)
+        env_a = _base_env(cache_dir, log_root, zones.a)
+        env_b = _base_env(cache_dir, log_root, zones.b)
 
         reported = {
             "s": _gettempdir_probe(env_s),
@@ -455,6 +467,43 @@ class TestBothProcessesReadTheStamp:
             f"both processes denied, but for different reasons: "
             f"daemon={daemon_verdict!r} cli={cli_verdict!r}"
         )
+
+
+class TestBothProcessesReadTheClaudeTempStamp:
+    """The daemon and the CLI fallback judge Claude Code's temp folder by the recorded value,
+    each while its own environment names a different one."""
+
+    @pytest.fixture(autouse=True)
+    def _three_separate_bases(self, zones) -> None:
+        bases = [_claude_base(z) for z in (zones.s, zones.a, zones.b)]
+        assert _none_nests(zones.s, zones.a, zones.b, *bases), (
+            f"a base inside a scratch zone would be allowed through that zone: {bases}"
+        )
+
+    def test_a_target_under_the_recorded_folder_is_allowed_by_both(
+        self, own_daemon, stamped_session, cache_dir, log_root, zones
+    ) -> None:
+        target = os.path.join(_claude_folder(zones.s), "scratchpad", "probe.py")
+        daemon_verdict = _daemon_can_write(own_daemon, stamped_session, target)
+        cli_verdict = _run_can_write_cli(stamped_session, target, cache_dir, log_root, zones.b)
+
+        assert daemon_verdict["can_write"] is True, daemon_verdict
+        assert cli_verdict["can_write"] is True, cli_verdict
+        assert daemon_verdict["reason"] == cli_verdict["reason"]
+
+    @pytest.mark.parametrize("process", ["daemon", "cli"])
+    def test_a_target_under_a_process_own_live_folder_is_refused_by_both(
+        self, own_daemon, stamped_session, cache_dir, log_root, zones, process
+    ) -> None:
+        live = zones.a if process == "daemon" else zones.b
+        target = os.path.join(_claude_folder(live), "probe.py")
+        daemon_verdict = _daemon_can_write(own_daemon, stamped_session, target)
+        cli_verdict = _run_can_write_cli(stamped_session, target, cache_dir, log_root, zones.b)
+
+        assert daemon_verdict["can_write"] is False, daemon_verdict
+        assert cli_verdict["can_write"] is False, cli_verdict
+        assert "[ENF-GATE-PLAN]" in (daemon_verdict["reason"] or ""), daemon_verdict
+        assert daemon_verdict["reason"] == cli_verdict["reason"]
 
 
 # --------------------------------------------------------------------------------- #
