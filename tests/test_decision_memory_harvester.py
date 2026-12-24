@@ -149,10 +149,30 @@ class TestPureFunctions:
         assert _parse_ts("") < _parse_ts("2026-06-26T00:00:00Z")
 
     def test_project_transcript_dir_encoding(self) -> None:
-        # [hv-dir]: each '/' and '.' becomes '-'.
+        # [hv-dir]: a path of slashes, dots, ASCII letters and digits; '/' and '.' become '-'.
         from writ.session.harvester import _project_transcript_dir
         got = _project_transcript_dir("/home/u/.claude/skills/writ", Path("/c"))
         assert got == Path("/c/projects/-home-u--claude-skills-writ")
+
+    @pytest.mark.parametrize("path, name", [
+        ("/Users/n/No Signboard/my_repo.v2", "-Users-n-No-Signboard-my-repo-v2"),
+        ("/w/a b", "-w-a-b"),
+        ("/w/a_b", "-w-a-b"),
+    ])
+    def test_a_space_or_underscore_in_the_path_becomes_a_dash(self, path, name) -> None:
+        # [hv-dir]: the name Claude Code itself gives the folder.
+        from writ.session.harvester import _project_transcript_dir
+        assert _project_transcript_dir(path, Path("/c")) == Path("/c/projects") / name
+
+    @pytest.mark.parametrize("path, name", [
+        ("/w/caf\u00e9", "-w-caf-"),
+        ("/w/\u540d", "-w--"),
+        ("/w/v\u0663", "-w-v-"),
+    ], ids=["accented letter", "cjk letter", "arabic digit"])
+    def test_a_non_ascii_letter_or_digit_in_the_path_becomes_a_dash(self, path, name) -> None:
+        # [hv-dir]: only ASCII letters and digits survive.
+        from writ.session.harvester import _project_transcript_dir
+        assert _project_transcript_dir(path, Path("/c")) == Path("/c/projects") / name
 
     def test_collect_plan_writes_extracts_and_fails_soft(self, tmp_path: Path) -> None:
         # [hv-plans]: a plan.md Write is extracted; a non-plan Write is ignored.

@@ -66,20 +66,31 @@ def resolve_project_root(explicit: str = "", start: str = "") -> tuple[str, str]
     return start, ROOT_FROM_CWD
 
 
-def _project_transcript_dir(repo_root: str, claude_home: Path) -> Path:
-    """The ~/.claude/projects/<encoded> dir for repo_root (each '/' and '.' -> '-').
+# Longer names are unsupported: project_boundary gives them no memory exemption, and the
+# transcript readers simply find no folder.
+ENCODED_PROJECT_NAME_MAX = 200
 
-    MOVED HERE FROM harvester.py, byte-unchanged, because it is now read on the WRITE
-    PATH: project_boundary derives this project's own memory directory from the boundary
-    root with it, and that module is a pure predicate module imported by gates.py at
-    module scope. Importing the harvester there would put git subprocesses, plan_harvest
-    and graph registration on every write. locators is stdlib-only and already sits below
-    every caller, so ONE definition serves the harvester, commit_capture and the boundary.
+
+def encoded_project_name(path: str) -> str:
+    """The folder name Claude Code gives a project: every character that is not an ASCII
+    letter or digit becomes '-'. Two paths can share one name, as they do in Claude Code."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def _project_transcript_dir(repo_root: str, claude_home: Path) -> Path:
+    """The ~/.claude/projects/<encoded> dir for repo_root (see encoded_project_name).
+
+    IT LIVES HERE, not in harvester.py, because it is read on the WRITE PATH:
+    project_boundary derives the project's and the workspace's memory directories with it,
+    and that module is a pure predicate module imported by gates.py at module scope.
+    Importing the harvester there would put git subprocesses, plan_harvest and graph
+    registration on every write. locators is stdlib-only and already sits below every
+    caller, so ONE definition serves the harvester, commit_capture and the boundary.
     harvester re-exports the name, so harvester._project_transcript_dir stays the seam its
-    own tests patch, and the encoding keeps exactly one pin
-    (tests/test_decision_memory_harvester.py::TestPureFunctions).
+    own tests patch, and the encoding is pinned literally in
+    tests/test_decision_memory_harvester.py::TestPureFunctions.
     """
-    return claude_home / "projects" / re.sub(r"[/.]", "-", repo_root)
+    return claude_home / "projects" / encoded_project_name(repo_root)
 
 
 # ── Session-scoped gate artifacts ───────────────────────────────────────────────

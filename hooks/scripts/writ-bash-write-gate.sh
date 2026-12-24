@@ -18,12 +18,12 @@
 #      that boundary enforceable on one of the two write doors, measured as a Bash write
 #      to a path the Write tool had just refused. This step refuses nothing by itself and
 #      decides nothing: the verdict is whatever _can_write_check returns for that path, so
-#      both doors now agree by construction. Note what the OS temp dir and this project's
-#      own ~/.claude memory dir get from the boundary predicate: it SUPPRESSES ITS OWN
-#      REFUSAL for them, which is not an allow. The work gate still runs, so a pre-approval
-#      write to /tmp is refused with [ENF-GATE-PLAN] on BOTH doors. That is the accepted
-#      cost of parity (C1 in this cycle's plan); the remedy, a scratch-zone allow arm in
-#      _check_work_gate, is deferred to its own cycle.
+#      both doors now agree by construction. The boundary predicate SUPPRESSES ITS OWN
+#      REFUSAL for the OS temp dir, Claude Code's temp folder, the project's and the
+#      workspace's memory folders and the workspace's shared plan folders, which is not an
+#      allow: the work gate still runs. Before approval that gate allows any file in the
+#      two temp folders, and in the others only the excluded paths (any .md is one). The
+#      rule is recorded in docs/adr/ADR-project-write-boundary.md.
 #
 # Redirect detection is QUOTE-AWARE: shlex(posix=False) keeps quote chars on
 # tokens, so a quoted '>' (e.g. `grep '>' app.pem`) is NOT treated as an operator;

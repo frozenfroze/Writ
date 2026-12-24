@@ -25,7 +25,7 @@ import pytest
 import writ
 
 SKILL_DIR = (Path(__file__).resolve().parent.parent)
-EXPECTED_VERSION = "1.12.0+frozenfroze.4"
+EXPECTED_VERSION = "1.12.0+frozenfroze.5"
 
 
 @pytest.fixture(scope="module")
