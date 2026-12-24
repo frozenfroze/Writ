@@ -141,15 +141,27 @@ analyze_js_ts() {
   local eslint=$(find_tool "$PROJECT_ROOT" "node_modules/.bin/eslint" "eslint")
   if [ -n "$eslint" ]; then
     local output
-    output=$("$eslint" "$file" --format=json 2>/dev/null) || true
+    # Before a write, $file is a copy in /tmp. ESLint picks its config by the linted file's
+    # path, so the copy got no parser settings and valid code was refused. Lint the text
+    # under its real path, from the project root (flat config is looked up from there), and
+    # report parse errors only: the full lint runs after the write.
+    if [ "${WRIT_PREWRITE:-}" = "1" ] && [ -n "${WRIT_PREWRITE_TARGET:-}" ]; then
+      output=$(cd "${PROJECT_ROOT:-.}" && "$eslint" --stdin \
+        --stdin-filename "$WRIT_PREWRITE_TARGET" --format=json < "$file" 2>/dev/null) || true
+    else
+      output=$("$eslint" "$file" --format=json 2>/dev/null) || true
+    fi
 
     python3 -c '
-import json, sys
+import json, os, sys
 file, output = sys.argv[1], sys.argv[2]
+prewrite = os.environ.get("WRIT_PREWRITE") == "1"
 try:
     data = json.loads(output)
     for result in data:
         for msg in result.get("messages", []):
+            if prewrite and not msg.get("fatal"):
+                continue
             sev = "error" if msg.get("severity", 0) == 2 else "warning"
             rule_id = msg.get("ruleId", "unknown")
             print(json.dumps({
@@ -224,8 +236,43 @@ print(json.dumps({
   fi
 }
 
+analyze_rust_syntax() {
+  local file="$1"
+  command -v rustfmt &>/dev/null || return 0
+  local edition="2021"
+  if [ -n "$PROJECT_ROOT" ] && [ -f "$PROJECT_ROOT/Cargo.toml" ]; then
+    edition=$(sed -n 's/^[[:space:]]*edition[[:space:]]*=[[:space:]]*"\([0-9]*\)".*/\1/p' \
+      "$PROJECT_ROOT/Cargo.toml" | head -1)
+    [ -n "$edition" ] || edition="2021"
+  fi
+  # Read from stdin so rustfmt parses this file only and never opens `mod x;` children.
+  local output
+  output=$(rustfmt --edition "$edition" --emit stdout < "$file" 2>&1 >/dev/null) || true
+  python3 -c '
+import json, re, sys
+file, output = sys.argv[1], sys.argv[2]
+message = None
+for line in output.splitlines():
+    if line.startswith("error"):
+        message = line.split(":", 1)[1].strip() if ":" in line else line
+        continue
+    m = re.match(r"\s*-->\s*<stdin>:(\d+):\d+", line)
+    if m and message:
+        print(json.dumps({"file": file, "line": int(m.group(1)), "severity": "error",
+                          "rule": "ENF-POST-007", "tool": "rustfmt", "message": message}))
+        message = None
+' "$file" "$output" 2>/dev/null
+}
+
 analyze_rust() {
   local file="$1"
+  # Before a write, cargo check would compile the crate on disk, not the proposed file,
+  # so a crate already broken on disk refused every write, the repairing one included.
+  # Pre-write judges the given file's syntax alone; the full check runs after the write.
+  if [ "${WRIT_PREWRITE:-}" = "1" ]; then
+    analyze_rust_syntax "$file"
+    return
+  fi
   if command -v cargo &>/dev/null && [ -n "$PROJECT_ROOT" ]; then
     local output
     output=$(cd "$PROJECT_ROOT" && cargo check --message-format=json 2>/dev/null) || true

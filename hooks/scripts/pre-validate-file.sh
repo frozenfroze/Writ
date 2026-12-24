@@ -122,6 +122,15 @@ if [ "$lang" = "unknown" ]; then exit 0; fi
 PROJECT_ROOT=$(detect_project_root "$FILE")
 
 # Run analysis on the temp file
+# WRIT_PREWRITE tells analyzers that check a whole project (Rust's cargo check) to judge
+# only the file they are given, since the proposed content is not on disk yet.
+# WRIT_PREWRITE_TARGET is the path the content will be written to, for tools (ESLint) that
+# choose their config by path.
+export WRIT_PREWRITE=1
+case "$FILE" in
+  /*) export WRIT_PREWRITE_TARGET="$FILE" ;;
+  *)  export WRIT_PREWRITE_TARGET="$PWD/$FILE" ;;
+esac
 OUTPUT=$("$SKILL_DIR/bin/run-analysis.sh" --project-root "$PROJECT_ROOT" "$TMPFILE" 2>&1)
 EXIT_CODE=$?
 

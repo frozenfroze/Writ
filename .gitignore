@@ -52,6 +52,7 @@ workflow-friction.log
 .claude/plans/
 .claude/debug/
 .claude/handoffs/
+.worktrees/
 .friction-snapshot
 cache/
 bible/.export_timestamp

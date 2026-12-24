@@ -26,6 +26,7 @@ recur through this module.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from writ.session import locators
@@ -34,6 +35,9 @@ from writ.session.locators import (
     _project_transcript_dir,
     resolve_project_root,
 )
+
+# A plans folder named like this belongs to one session and is never shared.
+_SESSION_FOLDER_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 # The three authorities a refusal can be issued under. One parameter, three values, no
 # booleans: `kind` selects both whether the plan's `## Files` declaration is honored (only
@@ -104,6 +108,16 @@ def is_contained(target: str, root: str) -> bool:
     return target == base or target.startswith(base + os.sep)
 
 
+def workspace_root(root: str) -> str:
+    """The folder that holds the outermost `.worktrees` on the way to `root`, or "".
+
+    A session in a worktree shares its workspace's memory and feature plans, and the
+    worktree's own path is what says where that workspace is. Pure text: no disk read.
+    """
+    head, _, tail = root.partition(f"{os.sep}.worktrees{os.sep}")
+    return head if tail else ""
+
+
 def scratch_zone(recorded: str) -> str:
     """The resolved scratch zone a write is judged against, or "" for no exemption.
 
@@ -131,17 +145,30 @@ def scratch_zone(recorded: str) -> str:
     return os.path.realpath(recorded)
 
 
+def claude_temp_zone(recorded: str) -> str:
+    """Claude Code's recorded temp folder, or "" for no exemption.
+
+    Like `scratch_zone`, it reads only the stamp and never the environment. Unlike it, it
+    does not resolve the value: a folder that is not its own real path is a symbolic link,
+    and following it would carry the exemption to wherever the link points.
+    """
+    recorded = str(recorded or "")
+    if not os.path.isabs(recorded) or os.path.realpath(recorded) != recorded:
+        return ""
+    return recorded
+
+
 def in_scratch_zone(target: str, root: str, zone: str) -> bool:
     """True when `target` is ephemeral scratch storage that needs no declaration.
 
-    `zone` is `scratch_zone`'s output: the session's stamped OS temporary directory, already
-    resolved, or "" when nothing was stamped. THE PARAMETER IS THE POINT. This module's
+    `zone` is `scratch_zone`'s or `claude_temp_zone`'s output: one stamped temp folder,
+    already resolved, or "" when nothing was stamped. THE PARAMETER IS THE POINT. This module's
     docstring promises a pure predicate that reads no process or session state, and the
     `tempfile.gettempdir()` call this function used to make was the one place it broke that
     promise -- and the one place the two write-gate processes could disagree.
 
     NO ZONE, NO EXEMPTION. The exemption is the only thing absence removes; containment, the
-    project's own memory directory and the approved plan's `## Files` all still judge the
+    memory and shared plan folders and the approved plan's `## Files` all still judge the
     write, so an in-project write is unaffected and an out-of-project one keeps a named way
     out. That is why fail-closed here is not the deadlock `boundary_root`'s abstain avoids.
 
@@ -160,14 +187,15 @@ def in_scratch_zone(target: str, root: str, zone: str) -> bool:
 
 
 def in_project_memory_dir(target: str, root: str) -> bool:
-    """True when the resolved `target` sits DIRECTLY in THIS project's own memory dir.
+    """True when the resolved `target` sits DIRECTLY in this project's memory dir, or in its
+    workspace root's (`workspace_root`) when the project lives in a worktree.
 
     Claude Code keeps per-project memory at `~/.claude/projects/<encoded-root>/memory/`, and
     an agent writes there every session. That directory is outside every project it belongs
     to, so this boundary refused all of it: measured for this repo, `is_contained` False and
     `in_scratch_zone` False, which left a plan-declared absolute path as the only way to
-    write memory at all. It is the project's OWN sidecar, derived from the project root, so
-    it is exempted HERE rather than in `gates._check_exempt_write`: that helper runs ahead of
+    write memory at all. Both folders are sidecars derived from the project root, so
+    they are exempted HERE rather than in `gates._check_exempt_write`: that helper runs ahead of
     mode and phase logic and returns an allow, which is more than this defect needs. Lifting
     the boundary refusal only leaves the work gate in charge of the write.
 
@@ -177,8 +205,8 @@ def in_project_memory_dir(target: str, root: str) -> bool:
     keyed on the parent segment being named `memory`) is deliberately NOT reused: as an
     ALLOWLIST that key is narrower than the policy, so it would exempt any file whose parent
     directory is called `memory`, including another project's `src/memory/` and
-    `/etc/memory/`. Forward from the root exempts exactly one directory, and another
-    project's memory dir stays refused.
+    `/etc/memory/`. Forward from the root exempts at most those two directories, and any
+    other project's memory dir stays refused.
 
     EXACT DIRNAME EQUALITY, the same comparison the settings exemption in
     `gates._check_exempt_write` makes. No prefix and no glob: a subdirectory under the memory
@@ -186,8 +214,10 @@ def in_project_memory_dir(target: str, root: str) -> bool:
     so a directory-shaped pattern would exempt any depth and `..` would walk out of it.
 
     `target` is expected to be `resolve_target`'s output, like every other predicate here.
-    Only the DERIVED directory is realpath'd, because HOME or `~/.claude` may be a symlink
-    and both sides of the comparison have to be resolved the same way. No HOME means no
+    ONLY `HOME/.claude` IS RESOLVED, because HOME or `~/.claude` may be a symlink. The rest
+    is appended as text, so a `projects`, encoded or `memory` folder that is itself a
+    symlink gives no exemption instead of moving it to wherever the link points. A root
+    whose encoded name is over ENCODED_PROJECT_NAME_MAX gets none either. No HOME means no
     derivation and no exemption: absence is not a grant.
     """
     if not target or not root:
@@ -195,10 +225,34 @@ def in_project_memory_dir(target: str, root: str) -> bool:
     home = os.environ.get("HOME", "")
     if not home:
         return False
-    memory_dir = os.path.realpath(
-        str(_project_transcript_dir(root, Path(home) / ".claude") / "memory")
-    )
-    return os.path.dirname(target) == memory_dir
+    claude_home = Path(os.path.realpath(os.path.join(home, ".claude")))
+    for owner in (root, workspace_root(root)):
+        if not owner:
+            continue
+        if len(locators.encoded_project_name(owner)) > locators.ENCODED_PROJECT_NAME_MAX:
+            continue
+        memory_dir = _project_transcript_dir(owner, claude_home) / "memory"
+        if os.path.dirname(target) == str(memory_dir):
+            return True
+    return False
+
+
+def in_shared_plan_dir(target: str, root: str) -> bool:
+    """True when the resolved `target` is a file at any depth inside a feature folder of the
+    workspace's plans: `<workspace root>/.claude/plans/<feature>/...`.
+
+    A folder named like a session id is not a feature folder: it holds one session's own
+    plan. The plans folder is derived and NOT resolved, so a `plans` that is a symlink gives
+    no exemption (`target` is already resolved, so it lands where the link points).
+    """
+    workspace = workspace_root(root)
+    if not workspace:
+        return False
+    plans = os.path.join(workspace, ".claude", "plans")
+    if not is_contained(target, plans):
+        return False
+    feature, _, inside = target[len(plans) + 1:].partition(os.sep)
+    return bool(inside) and not _SESSION_FOLDER_RE.fullmatch(feature)
 
 
 def declared_absolute_paths(root: str, session_id: str | None = None) -> set[str]:
@@ -220,7 +274,7 @@ def declared_absolute_paths(root: str, session_id: str | None = None) -> set[str
     `_find_plan_md` is called THROUGH the module rather than through a bound name so the
     plan resolution stays one patchable seam, which is how the write path's file-read budget
     is measured rather than asserted. This function is reached only after containment and
-    the scratch zone have both failed, so the common in-project write opens no plan.
+    every exempt folder have failed, so the common in-project write opens no plan.
 
     The two lazy imports are the pattern `role_scope.fetch_declared_scope` already uses for
     its http client: `gates.py` imports this module on the write path, and neither
@@ -281,17 +335,57 @@ _REARM = (
 
 _SCRATCH = "Paths under the OS temporary directory need no declaration."
 
-# The sentence for a session with NO stamped zone, because `_SCRATCH` is FALSE in that
-# state: the exemption is off, so telling the reader the temporary directory needs no
-# declaration sends them in a circle. A refusal must name the way out, and the way out here
-# is the same command that stamps the zone in the first place -- said with what else that
-# command does, so nobody reads it as a flag they can flip mid-cycle.
-_NO_ZONE = (
-    "This session recorded no scratch zone, so the temporary-directory exemption is OFF "
-    "for it (an older session cache predates the field). `writ mode set work "
-    "<session-id>` re-stamps it, and note what else that does: it starts a fresh planning "
-    "phase and re-arms both work gates, so it is a restart of the cycle and not a flag."
-)
+
+def _missing_stamp(kind: str, folders: str) -> str:
+    """The sentence for a temp folder the session never recorded.
+
+    `_SCRATCH` is FALSE in that state: the exemption is off, so telling the reader the folder
+    needs no declaration sends them in a circle. The way out is the command that stamps the
+    folder in the first place, said with what else that command does, so nobody reads it as a
+    flag they can flip mid-cycle. A dispatched sub-agent is told to leave that command alone:
+    the stamp is its main session's, and a sub-agent that sets a mode grants itself authority
+    its dispatcher never held.
+    """
+    if kind == KIND_DISPATCH:
+        return (
+            f"The main session recorded no {folders}, so that exemption is OFF. You must not "
+            "run `writ mode set` yourself: report this to the main session, which runs `writ "
+            "mode set work` for its own session id to re-stamp it (that restarts its cycle)."
+        )
+    return (
+        f"This session recorded no {folders}, so that exemption is OFF for it (usually an "
+        "older session cache that predates the field). `writ mode set work <session-id>` "
+        "re-stamps it, and note what else that does: it starts a fresh planning phase and "
+        "re-arms both work gates, so it is a restart of the cycle and not a flag."
+    )
+
+
+def _temp_folders(kind: str, root: str, zone: str, temp_zone: str, temp_recorded: str) -> str:
+    """What is true for this session about each temp folder, one sentence per folder."""
+    linked = not temp_zone and os.path.isabs(str(temp_recorded or ""))
+    if not zone and not temp_zone and not linked:
+        return _missing_stamp(
+            kind, "temp folder, neither the OS temporary directory nor Claude Code's")
+    inside = "is not exempt for this session, because the project is inside it."
+    if not zone:
+        scratch = _missing_stamp(kind, "OS temporary directory")
+    elif is_contained(root, zone):
+        scratch = f"The OS temporary directory {inside}"
+    else:
+        scratch = _SCRATCH
+    if linked:
+        claude = (
+            f"This session's Claude Code temp folder ('{temp_recorded}') is reached through a "
+            f"symbolic link (it resolves to '{os.path.realpath(temp_recorded)}'), so it is not "
+            "exempt."
+        )
+    elif not temp_zone:
+        claude = _missing_stamp(kind, "Claude Code temp folder")
+    elif is_contained(root, temp_zone):
+        claude = f"Claude Code's temp folder ('{temp_zone}') {inside}"
+    else:
+        claude = f"Paths under Claude Code's temp folder ('{temp_zone}') need no declaration."
+    return f"{scratch} {claude}"
 
 
 def _where(file_path: str, target: str) -> str:
@@ -307,7 +401,8 @@ def _where(file_path: str, target: str) -> str:
     return where
 
 
-def boundary_refusal(kind: str, file_path: str, target: str, root: str, zone: str) -> str:
+def boundary_refusal(kind: str, file_path: str, target: str, root: str,
+                     zone: str, temp_zone: str, temp_recorded: str) -> str:
     """The refusal text for one out-of-project write.
 
     EVERY VARIANT NAMES THE ACTION THAT UNBLOCKS IT, in the string itself, which is the only
@@ -319,14 +414,15 @@ def boundary_refusal(kind: str, file_path: str, target: str, root: str, zone: st
     binding, after approval it is one edit plus one word from the user, and inside a
     dispatch the child holds neither lever.
 
-    `zone` is `scratch_zone`'s output and it SELECTS THE LAST SENTENCE, because the
-    "needs no declaration" line is false for a session that recorded no zone: the exemption
-    is off for it, and a reader who acts on that sentence is sent in a circle. The parameter
-    is REQUIRED, with no default: exactly one call site exists, and a default would let a
-    future caller omit the fact the sentence is chosen by.
+    `zone` and `temp_zone` are `scratch_zone`'s and `claude_temp_zone`'s outputs and
+    `temp_recorded` is the raw stamp behind the second. They SELECT THE LAST SENTENCES
+    (`_temp_folders`), because "need no declaration" is false for a folder that is not
+    recorded, is a symbolic link or holds the project, and a reader who acts on it is sent in
+    a circle. They are REQUIRED, with no default: exactly one call site exists, and a default
+    would let a future caller omit the facts the sentences are chosen by.
     """
     where = _where(file_path, target)
-    scratch = _SCRATCH if zone else _NO_ZONE
+    scratch = _temp_folders(kind, root, zone, temp_zone, temp_recorded)
     if kind == KIND_DISPATCH:
         return (
             f"[{TAG}] Write refused: {where} is outside the project you were dispatched "
